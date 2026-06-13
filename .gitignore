@@ -1,0 +1,17 @@
+# Variáveis de ambiente locais (se você externalizar senha do Grafana etc.)
+.env
+
+# Sistema operacional
+.DS_Store
+Thumbs.db
+
+# Dados/volumes locais (não devem ir para o repo; são volumes nomeados do Docker)
+# Caso algum dia troque para bind mounts, ignore-os aqui:
+/data/
+/prometheus-data/
+/loki-data/
+/grafana-data/
+
+# Backups locais de config
+*.bak
+*.bak-*

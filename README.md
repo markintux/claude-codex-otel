@@ -1,143 +1,97 @@
-# Claude Code OTel Stack
+# claude-codex-otel
 
-Stack local de observabilidade para coletar métricas e logs do **Claude Code** via OpenTelemetry, com armazenamento em Prometheus + Loki e visualização no Grafana.
+Stack local de observabilidade para ferramentas de IA de código (**Claude Code** e **OpenAI Codex CLI**), via OpenTelemetry.
 
-## Arquitetura
+Coleta métricas e logs das duas ferramentas e entrega dashboards no Grafana, com filtro por **vendor** e por **project**.
 
 ```
-Claude Code (OTLP/gRPC)
-        │
-        ▼
-OTel Collector (4317)
-   ├── metrics ──► Prometheus (9090)
-   └── logs    ──► Loki (3100)
-                     │
-                     ▼
-                 Grafana (3000)
+Claude Code / Codex  ──OTLP──►  OTel Collector  ──►  Prometheus (métricas)
+                                                 └─►  Loki        (logs)
+                                                          └──►  Grafana (dashboards)
 ```
 
-Componentes (ver `docker-compose.yml`):
+## Componentes
 
-| Serviço          | Porta | Descrição                                          |
-| ---------------- | ----- | -------------------------------------------------- |
-| `otel-collector` | 4317 / 4318 / 9464 | Recebe OTLP do Claude Code e exporta para os backends |
-| `prometheus`     | 9090  | Armazena métricas (retenção 90 dias)               |
-| `loki`           | 3100  | Armazena logs (retenção 720h)                      |
-| `grafana`        | 3000  | Dashboards e exploração                            |
+| Serviço | Porta | Papel |
+|---|---|---|
+| otel-collector | 4317/4318/9464 | Recebe OTLP, reexporta p/ Prometheus e Loki |
+| prometheus | 9090 | Métricas (retenção 90d) |
+| loki | 3100 | Logs |
+| grafana | 3000 | Dashboards (login inicial: `admin` / `admin`) |
 
-## Como subir
+## Subir a stack
 
 ```bash
 docker compose up -d
-```
-
-Verifique:
-
-```bash
 docker compose ps
-curl -s http://localhost:9464/metrics | head   # métricas saindo do collector
 ```
 
-## Variáveis de ambiente do Claude Code
+Grafana em http://localhost:3000. Os datasources (Prometheus, Loki) e os **dashboards** são provisionados automaticamente por arquivo — nada de importar à mão.
 
-Exporte no shell onde o `claude` será executado (ou adicione ao seu `~/.bashrc` / `~/.zshrc`):
+> **Importante:** use `docker compose stop` / `start` ou `down` / `up` no dia a dia.
+> **NUNCA** use `docker compose down -v` a menos que queira apagar todo o histórico de métricas e logs (os volumes).
 
-```bash
-# Liga a telemetria do Claude Code
+## Dashboards (provisionados)
+
+Aparecem na pasta **AI Observability** do Grafana:
+
+- **Claude Code (25255)** — uso, custo real e latência do Claude Code
+- **Codex CLI - Telemetria** — uso, custo estimado e latência do Codex
+- **Multi-vendor (Claude vs Codex)** — comparativo lado a lado
+- **Orçamento - Custo por vendor** — custo por vendor + total, base para orçamento
+
+Os JSONs ficam em `grafana/dashboards/`. Para alterar um dashboard de forma permanente: edite na UI, exporte o JSON (Dashboard settings → JSON Model) e substitua o arquivo correspondente.
+
+## Configuração por máquina (necessária para a telemetria fluir)
+
+O repo sobe a *stack*, mas cada máquina precisa ligar a telemetria das ferramentas. Isso vive no ambiente do usuário, não no repo.
+
+### Claude Code + Codex — variáveis e wrappers no `~/.zshrc`
+
+```zsh
+# --- Telemetria Claude Code ---
 export CLAUDE_CODE_ENABLE_TELEMETRY=1
-
-# Exportadores OTLP
 export OTEL_METRICS_EXPORTER=otlp
 export OTEL_LOGS_EXPORTER=otlp
 export OTEL_EXPORTER_OTLP_PROTOCOL=grpc
 export OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4317
-
-# CRÍTICO para Prometheus — sem isso, contadores ficam "delta"
-# e o backend descarta silenciosamente
 export OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=cumulative
-
-# Habilita "título de sessão" via primeiro prompt nos logs
 export OTEL_LOG_USER_PROMPTS=1
-
-# Opcional — atributos de recurso para segmentar (multi-time, multi-projeto)
-export OTEL_RESOURCE_ATTRIBUTES="team.id=beerandcode,project=civic-chatbot"
-
-# Para debug inicial, intervalo de export menor (ms)
 export OTEL_METRIC_EXPORT_INTERVAL=10000
+
+# Injeta vendor + project por sessão (deriva o projeto da raiz do repo git)
+claude() {
+  local root proj
+  root="$(git rev-parse --show-toplevel 2>/dev/null)"
+  proj="$(basename "${root:-$PWD}")"
+  OTEL_RESOURCE_ATTRIBUTES="vendor=claude_code,project=${proj}" command claude "$@"
+}
+
+codex() {
+  local root proj
+  root="$(git rev-parse --show-toplevel 2>/dev/null)"
+  proj="$(basename "${root:-$PWD}")"
+  OTEL_RESOURCE_ATTRIBUTES="vendor=codex,project=${proj}" command codex "$@"
+}
 ```
 
-### Explicação de cada variável
+### Codex — `~/.codex/config.toml`
 
-| Variável | O que faz |
-| --- | --- |
-| `CLAUDE_CODE_ENABLE_TELEMETRY` | Liga o pipeline de telemetria do Claude Code. Sem isso, nada é emitido. |
-| `OTEL_METRICS_EXPORTER` / `OTEL_LOGS_EXPORTER` | Define que métricas e logs saem via OTLP. |
-| `OTEL_EXPORTER_OTLP_PROTOCOL` | Usa gRPC (porta 4317) — mais eficiente que HTTP/protobuf. |
-| `OTEL_EXPORTER_OTLP_ENDPOINT` | Endereço do collector. `localhost:4317` se o stack roda na mesma máquina. |
-| `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=cumulative` | **Obrigatório para Prometheus.** O default é `delta`, que o Prometheus descarta sem aviso, resultando em painéis vazios. |
-| `OTEL_LOG_USER_PROMPTS=1` | Inclui o conteúdo do primeiro prompt do usuário nos logs — facilita identificar sessões no Grafana. |
-| `OTEL_RESOURCE_ATTRIBUTES` | Atributos extras anexados a todas as métricas/logs (`team.id`, `project`, etc.). O collector os promove a labels Prometheus (`resource_to_telemetry_conversion: enabled`). |
-| `OTEL_METRIC_EXPORT_INTERVAL` | Intervalo em ms entre envios. `10000` (10s) é útil em debug; em produção use o default (60s). |
-
-### Testando
-
-Em um terminal com as variáveis exportadas, rode o `claude` normalmente. Depois consulte:
-
-```bash
-# Métricas devem aparecer no scrape do Prometheus
-curl -s http://localhost:9464/metrics | grep claude
+```toml
+[otel]
+environment = "local"
+log_user_prompt = false
+exporter = { otlp-http = { endpoint = "http://localhost:4318/v1/logs", protocol = "binary" } }
+metrics_exporter = { otlp-http = { endpoint = "http://localhost:4318/v1/metrics", protocol = "binary" } }
+trace_exporter = { otlp-http = { endpoint = "http://localhost:4318/v1/traces", protocol = "binary" } }
 ```
 
-## Grafana
+Aplique com `source ~/.zshrc` (ou abra um terminal novo). A telemetria só é capturada quando a stack está no ar **no momento do uso** das ferramentas.
 
-### 1. Primeiro acesso e criação de usuário
+## Notas
 
-1. Abra `http://localhost:3000`
-2. Login inicial:
-   - **usuário:** `admin`
-   - **senha:** `admin`
-   (definidos em `docker-compose.yml` via `GF_SECURITY_ADMIN_USER` / `GF_SECURITY_ADMIN_PASSWORD`)
-3. O Grafana pedirá para trocar a senha no primeiro login — defina uma senha forte.
-4. (Opcional) Para criar usuários adicionais:
-   - Menu lateral → **Administration → Users and access → Users → New user**
-   - Preencha nome, email, senha e atribua a função (`Admin`, `Editor` ou `Viewer`).
+- `metric_expiration` no `otel-collector-config.yaml` controla por quanto tempo o collector mantém uma métrica exposta entre sessões. Sem ele, o default é 5 min (gráficos esvaziam logo após o uso). Valores maiores (ex.: `168h`) dão continuidade, ao custo de mais cardinalidade.
+- O custo do Claude é **medido** (`claude_code_cost_usage_USD_total`); o do Codex é **estimado** (tokens × preço editável no dashboard). Use os totais como base de orçamento, não como valor contábil.
 
-Os datasources **Prometheus** e **Loki** já vêm provisionados automaticamente via `grafana/provisioning/datasources/datasources.yml`.
-
-### 2. Importando o dashboard oficial do Claude Code
-
-A Anthropic publica um dashboard de referência no Grafana.com com o ID **25255**. Para importá-lo:
-
-1. No Grafana, vá em **Dashboards → New → Import**.
-2. No campo **Import via grafana.com**, cole o ID `25255` e clique em **Load**.
-3. Quando o Grafana pedir o datasource, selecione **Prometheus** (já provisionado).
-4. Clique em **Import**.
-
-Se o dashboard usar variáveis como `team_id` ou `project`, elas serão populadas pelos labels gerados a partir do `OTEL_RESOURCE_ATTRIBUTES` configurado acima.
-
-### Dashboard não mostra dados?
-
-- Confirme que `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=cumulative` está exportado **antes** de iniciar o `claude`.
-- Verifique no Prometheus (`http://localhost:9090`) se existem séries começando com `claude_` — em **Status → Targets** o job `claude-code-metrics` deve estar `UP`.
-- Confira logs do collector: `docker compose logs -f otel-collector`.
-
-## Arquivos do projeto
-
-```
-.
-├── docker-compose.yml                          # Stack completo
-├── otel-collector-config.yaml                  # Pipeline OTLP → Prometheus/Loki
-├── prometheus.yml                              # Scrape do collector
-├── loki-config.yaml                            # Loki single-binary, filesystem
-└── grafana/
-    └── provisioning/
-        └── datasources/
-            └── datasources.yml                 # Prometheus + Loki pré-configurados
-```
-
-## Parar e limpar
-
-```bash
-docker compose down           # para os containers
-docker compose down -v        # remove também os volumes (apaga métricas e logs)
-```
+---
+Baseado no projeto [beerandcodeteam/claude-otel](https://github.com/beerandcodeteam/claude-otel).
